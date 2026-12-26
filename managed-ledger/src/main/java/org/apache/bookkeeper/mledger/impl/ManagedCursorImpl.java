@@ -675,8 +675,15 @@ public class ManagedCursorImpl implements ManagedCursor {
         return adopted;
     }
 
-    private void retainCursorLedger(LedgerHandle lh, long expectedVersion) {
-        retainedCursorLedgers.put(lh.getId(), new RetainedCursorLedger(lh, expectedVersion));
+    private void retainOrDeleteCursorLedger(LedgerHandle lh, long expectedVersion) {
+        synchronized (this) {
+            // Register before confirmed metadata deletion sweeps the map, or delete the candidate ourselves.
+            if (!cursorMetadataDeleted) {
+                retainedCursorLedgers.put(lh.getId(), new RetainedCursorLedger(lh, expectedVersion));
+                return;
+            }
+        }
+        asyncDeleteLedger(lh);
     }
 
     private void deleteUnreferencedRetainedCursorLedgers(ManagedCursorInfo cursorInfo, Stat stat) {
@@ -5427,13 +5434,13 @@ public class ManagedCursorImpl implements ManagedCursor {
             @Override
             public void uncertain(MetaStoreException e, long expectedVersion) {
                 log.warn().exceptionMessage(e).attr("ledgerId", lh.getId()).attr("expectedVersion", expectedVersion)
-                        .log("Failed to publish new cursor ledger, retaining it because the publication may have"
-                                + " committed");
-                // Close our handle, but keep the ledger until the cursor z-node moves past the expected version
-                // without referencing it.
+                        .log("Could not confirm publication of new cursor ledger");
                 lh.asyncClose((rc, handle, context) -> {
-                    retainCursorLedger(lh, expectedVersion);
-                    callback.operationFailed(e);
+                    try {
+                        retainOrDeleteCursorLedger(lh, expectedVersion);
+                    } finally {
+                        callback.operationFailed(e);
+                    }
                 }, null);
             }
         };
@@ -5711,7 +5718,7 @@ public class ManagedCursorImpl implements ManagedCursor {
 
     void asyncDeleteCursorLedger() {
         // A successful removal can overtake the PUT callback during shutdown. Either cleanup sees
-        // the installed handle, or the late publication must discard its own candidate.
+        // the installed or retained ledger, or the late publication must discard its own candidate.
         synchronized (this) {
             cursorMetadataDeleted = true;
         }
