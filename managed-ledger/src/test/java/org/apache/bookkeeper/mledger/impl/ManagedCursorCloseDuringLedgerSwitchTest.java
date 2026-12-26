@@ -30,6 +30,7 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.times;
@@ -1798,6 +1799,80 @@ public class ManagedCursorCloseDuringLedgerSwitchTest extends MockedBookKeeperTe
         Awaitility.await().untilAsserted(() ->
                 assertThat(bkc.getLedgers()).containsExactlyInAnyOrderElementsOf(before));
         verifyNoMoreInteractions(reset, delete);
+    }
+
+    @Test(dataProvider = "booleans", timeOut = 30000)
+    public void testUncertainCursorLedgerPublicationAfterDelete(boolean deleteTimesOut) throws Exception {
+        String name = "delete-before-publication-readback";
+        String path = "/managed-ledgers/" + name + "/cursor";
+        FaultInjectionMetadataStore store = spy(metadataStore);
+        BookKeeper client = spy(bkc);
+        @Cleanup("shutdown")
+        ManagedLedgerFactoryImpl ml = new ManagedLedgerFactoryImpl(store, client);
+        ManagedLedgerImpl ledger = (ManagedLedgerImpl) ml.open(name, defaultConfig());
+        ManagedCursorImpl cursor = (ManagedCursorImpl) ledger.openCursor("cursor");
+        Position target = ledger.addEntry("first".getBytes());
+        Set<Long> before = new HashSet<>(bkc.getLedgers());
+
+        // Commit the ledger reference, lose the PUT response, and hold the reconciliation read until DELETE finishes.
+        AtomicBoolean holdReadback = new AtomicBoolean();
+        CountDownLatch readbackStarted = new CountDownLatch(1);
+        CompletableFuture<Void> releaseReadback = new CompletableFuture<>();
+        doAnswer(invocation -> {
+            if (!holdReadback.compareAndSet(true, false)) {
+                return invocation.callRealMethod();
+            }
+            readbackStarted.countDown();
+            return releaseReadback.thenCompose(ignored -> metadataStore.get(path));
+        }).when(store).get(eq(path));
+        doAnswer(invocation -> {
+            Set<Option> options = invocation.getArgument(3);
+            return metadataStore.put(path, invocation.getArgument(1), invocation.getArgument(2), options)
+                    .thenCompose(stat -> {
+                        holdReadback.set(true);
+                        return CompletableFuture.failedFuture(new MetadataStoreException("Lost cursor PUT response"));
+                    });
+        }).doCallRealMethod().when(store).put(eq(path), any(byte[].class), any(), anySet());
+
+        ResetCursorCallback reset = mock(ResetCursorCallback.class);
+        DeleteCursorCallback delete = mock(DeleteCursorCallback.class);
+        try {
+            cursor.asyncResetCursor(target, false, reset);
+            assertThat(readbackStarted.await(5, TimeUnit.SECONDS)).isTrue();
+            long candidate = readCursorInfo(ledger, cursor).getCursorsLedgerId();
+            LedgerHandle candidateHandle = bkc.getLedgerMap().get(candidate);
+            assertThat(candidateHandle).isNotNull();
+            assertThat(before).doesNotContain(candidate);
+
+            CompletableFuture<Void> closing = close(cursor);
+            if (deleteTimesOut) {
+                store.failConditional(new MetadataStoreException(new TimeoutException("Cursor DELETE timed out")),
+                        (op, key) -> op == OperationType.DELETE && path.equals(key));
+            }
+            ledger.asyncDeleteCursor(cursor.getName(), delete, target);
+            if (deleteTimesOut) {
+                verify(delete, timeout(5000)).deleteCursorFailed(any(MetaStoreException.class), eq(target));
+            } else {
+                verify(delete, timeout(5000)).deleteCursorComplete(target);
+            }
+            assertThat(closing).isNotDone();
+            releaseReadback.complete(null);
+            closing.get(5, TimeUnit.SECONDS);
+            assertThat(candidateHandle.getLedgerMetadata().isClosed()).isTrue();
+            verify(reset).resetFailed(any(ManagedLedgerException.class), eq(target));
+            verifyNoMoreInteractions(reset, delete);
+
+            if (deleteTimesOut) {
+                assertThat(readCursorInfo(ledger, cursor).getCursorsLedgerId()).isEqualTo(candidate);
+                verify(client, never()).asyncDeleteLedger(eq(candidate), any(), any());
+                ledger.deleteCursor(cursor.getName());
+            }
+            Awaitility.await().atMost(5, TimeUnit.SECONDS).untilAsserted(() -> assertThat(bkc.getLedgers())
+                    .as("confirmed deletion must reclaim the candidate cursor ledger")
+                    .doesNotContain(candidate));
+        } finally {
+            releaseReadback.complete(null);
+        }
     }
 
     @Test(timeOut = 30000)
