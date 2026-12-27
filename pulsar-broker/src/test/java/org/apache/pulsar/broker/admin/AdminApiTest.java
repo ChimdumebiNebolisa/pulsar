@@ -337,7 +337,9 @@ public class AdminApiTest extends MockedPulsarServiceBaseTest {
     @AfterClass(alwaysRun = true)
     @Override
     public void cleanup() throws Exception {
-        pulsar.getConfiguration().setBrokerShutdownTimeoutMs(0);
+        if (pulsar != null) {
+            pulsar.getConfiguration().setBrokerShutdownTimeoutMs(0);
+        }
         super.internalCleanup();
         // TestNG keeps this test instance until the run ends, and the factory references the closed broker
         bundleFactory = null;
